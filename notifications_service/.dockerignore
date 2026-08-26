@@ -1,0 +1,6 @@
+.git
+.gitignore
+Dockerfile*
+docker-compose*.yaml
+README.md
+ex.go
