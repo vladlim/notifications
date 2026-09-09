@@ -2,6 +2,10 @@ package rabbitmq
 
 import (
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/streadway/amqp"
 )
@@ -32,14 +36,26 @@ type Config struct {
 }
 
 func New(cfg Config) (*rmq, error) {
-	conn, err := amqp.Dial(fmt.Sprintf("amqp://%s:%s@%s:%d",
-		cfg.BrokerConfig.Username,
-		cfg.BrokerConfig.Password,
-		cfg.BrokerConfig.Host,
-		cfg.BrokerConfig.Port,
-	))
-	if err != nil {
+	if err := validateConfig(cfg); err != nil {
 		return nil, err
+	}
+
+	amqpURL := (&url.URL{
+		Scheme: "amqp",
+		User: url.UserPassword(
+			cfg.BrokerConfig.Username,
+			cfg.BrokerConfig.Password,
+		),
+		Host: net.JoinHostPort(
+			cfg.BrokerConfig.Host,
+			strconv.Itoa(cfg.BrokerConfig.Port),
+		),
+		Path: "/",
+	}).String()
+
+	conn, err := amqp.Dial(amqpURL)
+	if err != nil {
+		return nil, fmt.Errorf("connect to RabbitMQ: %w", err)
 	}
 
 	rmq := &rmq{
@@ -53,6 +69,34 @@ func New(cfg Config) (*rmq, error) {
 	}
 
 	return rmq, nil
+}
+
+func validateConfig(cfg Config) error {
+	if strings.TrimSpace(cfg.BrokerConfig.Host) == "" {
+		return fmt.Errorf("RabbitMQ host is required")
+	}
+	if cfg.BrokerConfig.Port <= 0 || cfg.BrokerConfig.Port > 65535 {
+		return fmt.Errorf("invalid RabbitMQ port: %d", cfg.BrokerConfig.Port)
+	}
+	if strings.TrimSpace(cfg.BrokerConfig.Username) == "" {
+		return fmt.Errorf("RabbitMQ username is required")
+	}
+	if strings.TrimSpace(cfg.BrokerConfig.Password) == "" {
+		return fmt.Errorf("RabbitMQ password is required")
+	}
+	if strings.TrimSpace(cfg.QueueConfig.NotificationQueueName) == "" {
+		return fmt.Errorf("notification queue name is required")
+	}
+	if strings.TrimSpace(cfg.QueueConfig.DeadLetterExchange) == "" {
+		return fmt.Errorf("dead-letter exchange name is required")
+	}
+	if strings.TrimSpace(cfg.QueueConfig.DeadLetterQueue) == "" {
+		return fmt.Errorf("dead-letter queue name is required")
+	}
+	if cfg.QueueConfig.Prefetch <= 0 {
+		return fmt.Errorf("RabbitMQ prefetch must be positive")
+	}
+	return nil
 }
 
 func (rmq *rmq) declareQueues() error {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	netmail "net/mail"
+	"strings"
 	"time"
 
 	"github.com/vladlim/notifications/notifications_service/internal/requestctx"
@@ -36,6 +38,31 @@ type emailSender struct {
 }
 
 func New(cfg Config) (*emailSender, error) {
+	if strings.TrimSpace(cfg.Host) == "" {
+		return nil, fmt.Errorf("SMTP host is required")
+	}
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return nil, fmt.Errorf("invalid SMTP port: %d", cfg.Port)
+	}
+	if strings.TrimSpace(cfg.Username) == "" {
+		return nil, fmt.Errorf("SMTP username is required")
+	}
+	if strings.TrimSpace(cfg.Password) == "" {
+		return nil, fmt.Errorf("SMTP password is required")
+	}
+	if strings.TrimSpace(cfg.FromEmail) == "" {
+		return nil, fmt.Errorf("sender email is required")
+	}
+	if _, err := netmail.ParseAddress(cfg.FromEmail); err != nil {
+		return nil, fmt.Errorf("invalid sender email: %w", err)
+	}
+	if strings.TrimSpace(cfg.FromName) == "" {
+		return nil, fmt.Errorf("sender name is required")
+	}
+	if cfg.Logger == nil {
+		return nil, fmt.Errorf("logger is required")
+	}
+
 	client, err := mail.NewClient(
 		cfg.Host,
 		mail.WithPort(cfg.Port),

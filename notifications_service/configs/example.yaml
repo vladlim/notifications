@@ -4,7 +4,7 @@ server:
   addr: ":8080"
   read_header_timeout: 5s
   read_timeout: 15s
-  write_timeout: 30s
+  write_timeout: 1m
   idle_timeout: 60s
   shutdown_timeout: 15s
 
@@ -35,3 +35,14 @@ retry:
 
 wp:
   num_workers: 5
+
+database:
+  host: postgres
+  port: 5432
+  database: notifications
+  username: notification
+  password: notification
+
+inbox:
+  processing_timeout: 50s
+  lease_duration: 1m

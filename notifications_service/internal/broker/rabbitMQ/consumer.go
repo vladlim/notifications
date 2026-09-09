@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/streadway/amqp"
 	"github.com/vladlim/notifications/notifications_service/internal/service/notification"
@@ -33,15 +34,29 @@ type workerPool struct {
 	logger              *slog.Logger
 }
 
-func NewWorkerPool(cfg WorkerPoolConfig) *workerPool {
+func NewWorkerPool(cfg WorkerPoolConfig) (*workerPool, error) {
+	if cfg.NumWorkers <= 0 {
+		return nil, fmt.Errorf("worker count must be positive")
+	}
+	if cfg.NotificationService == nil {
+		return nil, fmt.Errorf("notification service is required")
+	}
+	if cfg.Logger == nil {
+		return nil, fmt.Errorf("logger is required")
+	}
+
 	return &workerPool{
 		numWorkers:          cfg.NumWorkers,
 		notificationService: cfg.NotificationService,
 		logger:              cfg.Logger,
-	}
+	}, nil
 }
 
 func (wp *workerPool) Run(ctx context.Context, deliveries <-chan amqp.Delivery) error {
+	if deliveries == nil {
+		return fmt.Errorf("delivery channel is required")
+	}
+
 	var workers sync.WaitGroup
 	workers.Add(wp.numWorkers)
 
@@ -110,6 +125,16 @@ func (wp *workerPool) processDelivery(
 		Payload:     message.Payload,
 	})
 	if err != nil {
+		if errors.Is(err, notification.ErrAlreadyProcessing) {
+			wp.logger.InfoContext(
+				ctx,
+				"notification is already processing; returning delivery to queue",
+				slog.Int("worker_id", workerID),
+			)
+			wp.requeueAfter(ctx, delivery, time.Second)
+			return
+		}
+
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			wp.logger.InfoContext(
 				ctx,
@@ -138,6 +163,17 @@ func (wp *workerPool) processDelivery(
 			slog.String("error", err.Error()),
 		)
 	}
+}
+
+func (wp *workerPool) requeueAfter(ctx context.Context, delivery amqp.Delivery, delay time.Duration) {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	wp.requeue(delivery)
 }
 
 func (wp *workerPool) requeue(delivery amqp.Delivery) {

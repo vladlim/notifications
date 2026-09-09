@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"time"
 )
 
 type server struct {
 	server *http.Server
-	logger *slog.Logger
 }
 
 type ServerConfig struct {
@@ -21,11 +19,28 @@ type ServerConfig struct {
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
 	IdleTimeout       time.Duration
-
-	Logger *slog.Logger
 }
 
-func NewServer(cfg ServerConfig) *server {
+func NewServer(cfg ServerConfig) (*server, error) {
+	if cfg.Handler == nil {
+		return nil, fmt.Errorf("HTTP handler is required")
+	}
+	if cfg.Addr == "" {
+		return nil, fmt.Errorf("HTTP address is required")
+	}
+	if cfg.ReadHeaderTimeout <= 0 {
+		return nil, fmt.Errorf("HTTP read header timeout must be positive")
+	}
+	if cfg.ReadTimeout <= 0 {
+		return nil, fmt.Errorf("HTTP read timeout must be positive")
+	}
+	if cfg.WriteTimeout <= 0 {
+		return nil, fmt.Errorf("HTTP write timeout must be positive")
+	}
+	if cfg.IdleTimeout <= 0 {
+		return nil, fmt.Errorf("HTTP idle timeout must be positive")
+	}
+
 	return &server{
 		server: &http.Server{
 			Addr:              cfg.Addr,
@@ -35,8 +50,7 @@ func NewServer(cfg ServerConfig) *server {
 			WriteTimeout:      cfg.WriteTimeout,
 			IdleTimeout:       cfg.IdleTimeout,
 		},
-		logger: cfg.Logger,
-	}
+	}, nil
 }
 
 func (s *server) Run() error {

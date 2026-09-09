@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -26,11 +27,18 @@ type handler struct {
 	logger              *slog.Logger
 }
 
-func NewHandler(cfg HandlerConfig) *handler {
+func NewHandler(cfg HandlerConfig) (*handler, error) {
+	if cfg.NotificationService == nil {
+		return nil, fmt.Errorf("notification service is required")
+	}
+	if cfg.Logger == nil {
+		return nil, fmt.Errorf("logger is required")
+	}
+
 	return &handler{
 		notificationService: cfg.NotificationService,
 		logger:              cfg.Logger,
-	}
+	}, nil
 }
 
 func (h *handler) Routes() http.Handler {

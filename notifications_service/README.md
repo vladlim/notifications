@@ -21,7 +21,9 @@ emailer:
   from_name: notification_service
 ```
 
-Для Mail.ru в `password` нужно передать пароль приложения. Реальные секреты не следует коммитить в Git.
+Для Mail.ru в `password` нужно передать пароль приложения.
+
+PostgreSQL и inbox настраиваются секциями `database` и `inbox`. Схема создаётся из `migrations/001_create_notification_inbox.sql` при первом запуске PostgreSQL-контейнера.
 
 Запуск notification service, RabbitMQ и тестового producer:
 
@@ -68,15 +70,9 @@ Push реально не отправляется: ручка проверяет
 ```bash
 curl --get http://localhost:8081/send-test-email \
   --data-urlencode 'to=recipient@example.com' \
-  --data-urlencode 'sender=Иван Иванов' \
-  --data-urlencode 'topic=Проблема с заселением' \
-  --data-urlencode 'description=Не получается отправить заявление'
+  --data-urlencode 'sender=Тест Тестович' \
+  --data-urlencode 'topic=Тестовая тема' \
+  --data-urlencode 'description=Тестовое описание'
 ```
 
 Успешный ответ producer: `202 Accepted`. После публикации notification service читает сообщение из RabbitMQ и отправляет письмо через SMTP.
-
-Логи обоих сервисов:
-
-```bash
-docker compose logs -f notification-test-producer notification-service
-```

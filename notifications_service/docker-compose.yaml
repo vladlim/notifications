@@ -1,4 +1,21 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: notifications
+      POSTGRES_USER: notification
+      POSTGRES_PASSWORD: notification
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U notification -d notifications"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+
   rabbitmq:
     image: rabbitmq:4-management-alpine
     environment:
@@ -21,6 +38,8 @@ services:
       dockerfile: Dockerfile
     command: ["-config_path=/app/configs/config.yaml"]
     depends_on:
+      postgres:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
     ports:
@@ -45,4 +64,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  postgres-data:
   rabbitmq-data:

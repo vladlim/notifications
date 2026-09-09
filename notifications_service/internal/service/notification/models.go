@@ -21,6 +21,7 @@ type NotificationRawMessage struct {
 
 type NotificationMessage interface {
 	Type() MessageType
+	Key() uuid.UUID
 }
 
 type EmailMessage struct {
@@ -42,6 +43,14 @@ func (*EmailMessage) Type() MessageType {
 	return MessageTypeEmail
 }
 
+func (m *EmailMessage) Key() uuid.UUID {
+	return m.IdempotencyKey
+}
+
 func (*PushMessage) Type() MessageType {
 	return MessageTypePush
+}
+
+func (m *PushMessage) Key() uuid.UUID {
+	return m.IdempotencyKey
 }

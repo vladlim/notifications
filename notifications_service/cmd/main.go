@@ -10,10 +10,12 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	rabbitmq "github.com/vladlim/notifications/notifications_service/internal/broker/rabbitMQ"
 	"github.com/vladlim/notifications/notifications_service/internal/config"
 	loggerpkg "github.com/vladlim/notifications/notifications_service/internal/logger"
+	"github.com/vladlim/notifications/notifications_service/internal/repository"
 	"github.com/vladlim/notifications/notifications_service/internal/server"
 	"github.com/vladlim/notifications/notifications_service/internal/service/notification"
 	"github.com/vladlim/notifications/notifications_service/internal/service/senders/emailer"
@@ -40,6 +42,21 @@ func run(configPath string) error {
 	if err != nil {
 		return fmt.Errorf("initialize logger: %w", err)
 	}
+
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer startupCancel()
+
+	inboxRepository, err := repository.New(startupCtx, repository.Config{
+		Host:     cfg.DatabaseConfig.Host,
+		Port:     cfg.DatabaseConfig.Port,
+		Database: cfg.DatabaseConfig.Database,
+		Username: cfg.DatabaseConfig.Username,
+		Password: cfg.DatabaseConfig.Password,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize PostgreSQL repository: %w", err)
+	}
+	defer inboxRepository.Close()
 
 	broker, err := rabbitmq.New(rabbitmq.Config{
 		BrokerConfig: rabbitmq.BrokerConfig{
@@ -81,23 +98,30 @@ func run(configPath string) error {
 	notificationService, err := notification.New(notification.Config{
 		EmailSender: emailSender,
 		PushSender:  pushSender,
-		InboxRepo:   nil,
+		InboxRepo:   inboxRepository,
 		Logger:      appLogger,
 		RetryConfig: notification.RetryConfig{
 			MaxAttempts:  cfg.RetryConfig.MaxAttempts,
 			InitialDelay: cfg.RetryConfig.InitialDelay,
 			MaxDelay:     cfg.RetryConfig.MaxDelay,
 		},
+		InboxConfig: notification.InboxConfig{
+			ProcessingTimeout: cfg.InboxConfig.ProcessingTimeout,
+			LeaseDuration:     cfg.InboxConfig.LeaseDuration,
+		},
 	})
 	if err != nil {
 		return fmt.Errorf("initialize notification service: %w", err)
 	}
 
-	workerPool := rabbitmq.NewWorkerPool(rabbitmq.WorkerPoolConfig{
+	workerPool, err := rabbitmq.NewWorkerPool(rabbitmq.WorkerPoolConfig{
 		NumWorkers:          cfg.WPConfig.NumWorkers,
 		NotificationService: notificationService,
 		Logger:              appLogger,
 	})
+	if err != nil {
+		return fmt.Errorf("initialize notification worker pool: %w", err)
+	}
 
 	consumer, err := rabbitmq.NewNotificationConsumer(rabbitmq.NotificationConsumerConfig{
 		Broker: broker,
@@ -108,11 +132,15 @@ func run(configPath string) error {
 		return fmt.Errorf("initialize notification consumer: %w", err)
 	}
 
-	handler := server.NewHandler(server.HandlerConfig{
+	handler, err := server.NewHandler(server.HandlerConfig{
 		NotificationService: notificationService,
 		Logger:              appLogger,
 	})
-	httpServer := server.NewServer(server.ServerConfig{
+	if err != nil {
+		return fmt.Errorf("initialize HTTP handler: %w", err)
+	}
+
+	httpServer, err := server.NewServer(server.ServerConfig{
 		Addr:              cfg.ServerConfig.Addr,
 		Handler:           handler.Routes(),
 		ReadHeaderTimeout: cfg.ServerConfig.ReadHeaderTimeout,
@@ -120,6 +148,9 @@ func run(configPath string) error {
 		WriteTimeout:      cfg.ServerConfig.WriteTimeout,
 		IdleTimeout:       cfg.ServerConfig.IdleTimeout,
 	})
+	if err != nil {
+		return fmt.Errorf("initialize HTTP server: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(
 		context.Background(),

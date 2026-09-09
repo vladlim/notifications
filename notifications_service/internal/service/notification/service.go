@@ -2,13 +2,16 @@ package notification
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/vladlim/notifications/notifications_service/internal/service/senders/emailer"
 	"github.com/vladlim/notifications/notifications_service/internal/service/senders/pusher"
 )
@@ -22,6 +25,20 @@ type PushSender interface {
 }
 
 type InboxRepo interface {
+	ClaimNotification(
+		ctx context.Context,
+		idempotencyKey uuid.UUID,
+		payloadHash string,
+		leaseDuration time.Duration,
+	) (processingToken uuid.UUID, acquired bool, err error)
+	MarkNotificationSent(ctx context.Context, idempotencyKey, processingToken uuid.UUID) error
+	MarkNotificationFailed(
+		ctx context.Context,
+		idempotencyKey uuid.UUID,
+		processingToken uuid.UUID,
+		processErr error,
+	) error
+	ReleaseNotification(ctx context.Context, idempotencyKey, processingToken uuid.UUID) error
 }
 
 type Config struct {
@@ -32,12 +49,18 @@ type Config struct {
 	Logger *slog.Logger
 
 	RetryConfig RetryConfig
+	InboxConfig InboxConfig
 }
 
 type RetryConfig struct {
 	MaxAttempts  int
 	InitialDelay time.Duration
 	MaxDelay     time.Duration
+}
+
+type InboxConfig struct {
+	ProcessingTimeout time.Duration
+	LeaseDuration     time.Duration
 }
 
 type notificationService struct {
@@ -48,6 +71,7 @@ type notificationService struct {
 	logger *slog.Logger
 
 	retryCfg *RetryConfig
+	inboxCfg *InboxConfig
 }
 
 func New(cfg Config) (*notificationService, error) {
@@ -57,17 +81,37 @@ func New(cfg Config) (*notificationService, error) {
 	if cfg.PushSender == nil {
 		return nil, fmt.Errorf("push sender is required")
 	}
+	if cfg.InboxRepo == nil {
+		return nil, fmt.Errorf("inbox repository is required")
+	}
 	if cfg.Logger == nil {
 		return nil, fmt.Errorf("logger is required")
 	}
+	if cfg.InboxConfig.ProcessingTimeout <= 0 {
+		return nil, fmt.Errorf("inbox processing timeout must be positive")
+	}
+	if cfg.InboxConfig.LeaseDuration <= cfg.InboxConfig.ProcessingTimeout {
+		return nil, fmt.Errorf("inbox lease duration must be greater than processing timeout")
+	}
+	if cfg.RetryConfig.MaxAttempts <= 0 {
+		return nil, fmt.Errorf("retry max attempts must be positive")
+	}
+	if cfg.RetryConfig.InitialDelay <= 0 {
+		return nil, fmt.Errorf("retry initial delay must be positive")
+	}
+	if cfg.RetryConfig.MaxDelay < cfg.RetryConfig.InitialDelay {
+		return nil, fmt.Errorf("retry max delay must not be less than initial delay")
+	}
 
 	retryConfig := cfg.RetryConfig
+	inboxConfig := cfg.InboxConfig
 	return &notificationService{
 		emailSender: cfg.EmailSender,
 		pushSender:  cfg.PushSender,
 		inboxRepo:   cfg.InboxRepo,
 		logger:      cfg.Logger,
 		retryCfg:    &retryConfig,
+		inboxCfg:    &inboxConfig,
 	}, nil
 }
 
@@ -99,7 +143,7 @@ func (s *notificationService) SendEmail(
 	if emailMsg == nil {
 		return fmt.Errorf("%w: email message is nil", ErrInvalidMessage)
 	}
-	if emailMsg.IdempotencyKey.String() == "00000000-0000-0000-0000-000000000000" {
+	if emailMsg.IdempotencyKey == uuid.Nil {
 		return fmt.Errorf("%w: idempotency_key is required", ErrInvalidMessage)
 	}
 	if len(emailMsg.To) == 0 {
@@ -112,19 +156,13 @@ func (s *notificationService) SendEmail(
 		return fmt.Errorf("%w: body is required", ErrInvalidMessage)
 	}
 
-	// check idempotency key
-
-	if err := s.processWithRetry(ctx, func(ctx context.Context) error {
+	return s.processNotification(ctx, emailMsg, func(ctx context.Context) error {
 		return s.emailSender.SendEmail(ctx, emailer.EmailMessage{
 			To:      emailMsg.To,
 			Subject: emailMsg.Subject,
 			Body:    emailMsg.Body,
 		})
-	}, emailer.IsRetryable); err != nil {
-		return err
-	}
-
-	return nil
+	}, emailer.IsRetryable)
 }
 
 func (s *notificationService) SendPush(
@@ -134,7 +172,7 @@ func (s *notificationService) SendPush(
 	if pushMsg == nil {
 		return fmt.Errorf("%w: push message is nil", ErrInvalidMessage)
 	}
-	if pushMsg.IdempotencyKey.String() == "00000000-0000-0000-0000-000000000000" {
+	if pushMsg.IdempotencyKey == uuid.Nil {
 		return fmt.Errorf("%w: idempotency_key is required", ErrInvalidMessage)
 	}
 	if len(pushMsg.To) == 0 {
@@ -147,20 +185,84 @@ func (s *notificationService) SendPush(
 		return fmt.Errorf("%w: body is required", ErrInvalidMessage)
 	}
 
-	// check idempotency key
-
-	if err := s.processWithRetry(ctx, func(ctx context.Context) error {
+	return s.processNotification(ctx, pushMsg, func(ctx context.Context) error {
 		return s.pushSender.SendPush(ctx, pusher.PushMessage{
 			To:        pushMsg.To,
 			Title:     pushMsg.Title,
 			Body:      pushMsg.Body,
 			PhotoLink: pushMsg.PhotoLink,
 		})
-	}, func(error) bool { return false }); err != nil {
-		return err
+	}, func(error) bool { return false })
+}
+
+func (s *notificationService) processNotification(
+	ctx context.Context,
+	msg NotificationMessage,
+	process func(context.Context) error,
+	shouldRetry func(error) bool,
+) error {
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("marshal notification for inbox: %w", err)
+	}
+	payloadHash := fmt.Sprintf("%x", sha256.Sum256(append([]byte(msg.Type()+"\x00"), payload...)))
+
+	processingToken, acquired, err := s.inboxRepo.ClaimNotification(
+		ctx,
+		msg.Key(),
+		payloadHash,
+		s.inboxCfg.LeaseDuration,
+	)
+	if err != nil {
+		return fmt.Errorf("claim notification in inbox: %w", err)
+	}
+	if !acquired {
+		s.logger.InfoContext(
+			ctx,
+			"notification already claimed",
+			slog.String("idempotency_key", msg.Key().String()),
+		)
+		return nil
 	}
 
-	return nil
+	processingCtx, cancel := context.WithTimeout(ctx, s.inboxCfg.ProcessingTimeout)
+	defer cancel()
+
+	processErr := s.processWithRetry(processingCtx, process, shouldRetry)
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finalizeCancel()
+
+	if processErr == nil {
+		if err := s.inboxRepo.MarkNotificationSent(
+			finalizeCtx,
+			msg.Key(),
+			processingToken,
+		); err != nil {
+			return fmt.Errorf("finalize sent notification: %w", err)
+		}
+		return nil
+	}
+
+	if errors.Is(processErr, context.Canceled) || errors.Is(processErr, context.DeadlineExceeded) {
+		if err := s.inboxRepo.ReleaseNotification(
+			finalizeCtx,
+			msg.Key(),
+			processingToken,
+		); err != nil {
+			return errors.Join(processErr, fmt.Errorf("release inbox claim: %w", err))
+		}
+		return processErr
+	}
+
+	if err := s.inboxRepo.MarkNotificationFailed(
+		finalizeCtx,
+		msg.Key(),
+		processingToken,
+		processErr,
+	); err != nil {
+		return errors.Join(processErr, fmt.Errorf("mark inbox notification failed: %w", err))
+	}
+	return processErr
 }
 
 func (s *notificationService) processWithRetry(

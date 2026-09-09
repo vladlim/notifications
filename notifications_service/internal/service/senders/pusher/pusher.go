@@ -2,6 +2,7 @@ package pusher
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 )
 
@@ -16,6 +17,10 @@ type pushSender struct {
 }
 
 func New(cfg Config) (*pushSender, error) {
+	if cfg.Logger == nil {
+		return nil, fmt.Errorf("logger is required")
+	}
+
 	// init push client
 
 	return &pushSender{

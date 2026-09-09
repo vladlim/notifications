@@ -40,6 +40,9 @@ func (h *handler) handleServiceError(err error) int {
 	case errors.Is(err, notification.ErrInvalidMessage),
 		errors.Is(err, notification.ErrUnknownMsgType):
 		return http.StatusBadRequest
+	case errors.Is(err, notification.ErrIdempotencyConflict),
+		errors.Is(err, notification.ErrAlreadyProcessing):
+		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError
 	}
